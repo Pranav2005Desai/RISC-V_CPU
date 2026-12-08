@@ -1,2 +1,4 @@
-obj_dir/
+build/
+__pycache__/
 *.vcd
+*.fst
