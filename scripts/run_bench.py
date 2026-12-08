@@ -32,6 +32,8 @@ def build(src):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--md", help="write a markdown table here")
+    ap.add_argument("--soc", action="store_true", help="cached system: add cache statistics")
+    ap.add_argument("--memlat", type=int, default=20)
     args = ap.parse_args()
     os.makedirs(WORK, exist_ok=True)
 
@@ -43,25 +45,40 @@ def main():
         rtl_trace = os.path.join(WORK, name + ".rtl.trace")
         perf_file = os.path.join(WORK, name + ".perf")
         ISS(elf).run(iss_trace)
+        extra = [f"+MEMLAT={args.memlat}"] if args.soc else []
         ok, log = run_sim(hexf, symbols(elf)["tohost"], trace=rtl_trace, perf=perf_file,
-                          max_cycles=20_000_000)
+                          max_cycles=20_000_000, extra=extra)
         match = ok and open(iss_trace).read() == open(rtl_trace).read()
         fails += not match
         p = read_perf(perf_file)
         rows.append((name, match, p))
 
-    hdr = ("| Benchmark | Instructions | Cycles | CPI | Load-use | Branch/jump flush | "
-           "Divider stall | Trace match |")
-    sep = "|---|---:|---:|---:|---:|---:|---:|:---:|"
+    if args.soc:
+        hdr = ("| Benchmark | Instructions | Cycles | CPI | I-misses | D-accesses | D-miss rate | "
+               "Write-backs | I-stall | D-stall | Trace match |")
+        sep = "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|"
+    else:
+        hdr = ("| Benchmark | Instructions | Cycles | CPI | Load-use | Branch/jump flush | "
+               "Divider stall | Trace match |")
+        sep = "|---|---:|---:|---:|---:|---:|---:|:---:|"
     lines = [hdr, sep]
     for name, match, p in rows:
         cpi = p["cycles"] / p["instret"]
-        lines.append(f"| {name} | {p['instret']} | {p['cycles']} | {cpi:.2f} | "
-                     f"{p['load_use']} | {2 * p['redirects']} | {p['div_stall']} | "
-                     f"{'yes' if match else 'NO'} |")
+        if args.soc:
+            # every access ends with exactly one hit cycle (a miss is refilled, then hits)
+            acc = p["dc_hits"]
+            mr = 100.0 * p["dc_misses"] / acc if acc else 0.0
+            lines.append(f"| {name} | {p['instret']} | {p['cycles']} | {cpi:.2f} | {p['ic_misses']} | "
+                         f"{acc} | {mr:.1f}% | {p['dc_writebacks']} | {p['imem_stall']} | "
+                         f"{p['dmem_stall']} | {'yes' if match else 'NO'} |")
+        else:
+            lines.append(f"| {name} | {p['instret']} | {p['cycles']} | {cpi:.2f} | "
+                         f"{p['load_use']} | {2 * p['redirects']} | {p['div_stall']} | "
+                         f"{'yes' if match else 'NO'} |")
     table = "\n".join(lines)
     print(table)
-    print("\nStall columns are cycles lost. Each taken branch or jump costs 2 cycles.")
+    print("\nStall columns are cycles lost. Each taken branch or jump costs 2 cycles."
+          + (f" Memory first-beat latency {args.memlat} cycles." if args.soc else ""))
     if args.md:
         with open(args.md, "w") as f:
             f.write(table + "\n")
