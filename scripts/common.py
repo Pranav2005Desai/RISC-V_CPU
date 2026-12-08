@@ -4,7 +4,7 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SIM = os.path.join(ROOT, "build", "Vtb_top")
+SIM = os.path.abspath(os.environ.get("SIM", os.path.join(ROOT, "build", "Vtb_top")))
 PREFIX = os.environ.get("RISCV_PREFIX", "riscv64-unknown-elf-")
 MARCH = ["-march=rv32im", "-mabi=ilp32"]
 
@@ -31,8 +31,9 @@ def elf_to_hex(elf, hexfile, base=0x80000000):
     sh([PREFIX + "objcopy", "-O", "verilog", f"--change-addresses=-{base:#x}", elf, hexfile])
 
 
-def run_sim(hexfile, tohost, trace=None, sig=None, perf=None, max_cycles=2_000_000):
-    args = [SIM, f"+HEX={hexfile}", f"+TOHOST={tohost:08x}", f"+MAXCYC={max_cycles}"]
+def run_sim(hexfile, tohost, trace=None, sig=None, perf=None, max_cycles=2_000_000, extra=()):
+    args = [SIM, f"+HEX={hexfile}", f"+TOHOST={tohost:08x}", f"+MAXCYC={max_cycles}", *extra,
+            *os.environ.get("SIM_ARGS", "").split()]
     if trace:
         args.append(f"+TRACE={trace}")
     if perf:

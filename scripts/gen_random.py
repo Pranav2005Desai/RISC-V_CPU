@@ -17,6 +17,12 @@ import sys
 
 POOL = [f"x{i}" for i in range(1, 9)]     # x1..x8: random data registers
 BASE = "x30"                               # data buffer pointer
+ALIAS = ["x26", "x27", "x28"]              # buf + 2, 4 and 8 KiB: the 4 and 8 KiB bases
+                                           # alias buf's cache sets (conflict misses,
+                                           # evictions); with offsets up to 2 KiB the
+                                           # bases together touch every set of a cache
+                                           # with up to 4 KiB per way
+REGION = 12288                             # bytes reserved after buf
 TMP = "x31"                                # used for JALR address
 LOOP = "x29"                               # loop counter
 CORNER = [0, 1, 0xFFFFFFFF, 0x80000000, 0x7FFFFFFF, 2, 0xFFFFFFFE, 0x80000001]
@@ -60,7 +66,12 @@ class Gen:
         self.emit(f"li {rd}, {v - (1 << 32) if v >> 31 else v}")
 
     def mem_off(self, size):
-        return self.r.randrange(0, 256, size)
+        # mostly a small hot region (reuse, hits); sometimes anywhere in 2 KiB
+        hi = 256 if self.r.random() < 0.6 else 2048
+        return self.r.randrange(0, hi, size)
+
+    def base(self):
+        return self.r.choice([BASE, BASE] + ALIAS)
 
     # one straight-line instruction (no control flow)
     def simple(self):
@@ -82,18 +93,18 @@ class Gen:
             self.emit(f"{self.r.choice(M_OPS)} {self.reg()}, {self.reg()}, {self.reg()}")
         elif k == "load":
             op, n = self.r.choice(LOADS)
-            self.emit(f"{op} {self.reg()}, {self.mem_off(n)}({BASE})")
+            self.emit(f"{op} {self.reg()}, {self.mem_off(n)}({self.base()})")
         elif k == "store":
             op, n = self.r.choice(STORES)
-            self.emit(f"{op} {self.reg()}, {self.mem_off(n)}({BASE})")
+            self.emit(f"{op} {self.reg()}, {self.mem_off(n)}({self.base()})")
         elif k == "loaduse":
             # load immediately followed by a consumer of the loaded register
             op, n = self.r.choice(LOADS)
             rd = self.reg()
-            self.emit(f"{op} {rd}, {self.mem_off(n)}({BASE})")
+            self.emit(f"{op} {rd}, {self.mem_off(n)}({self.base()})")
             if self.r.random() < 0.3:
                 sop, sn = self.r.choice(STORES)
-                self.emit(f"{sop} {rd}, {self.mem_off(sn)}({BASE})")   # load -> store data
+                self.emit(f"{sop} {rd}, {self.mem_off(sn)}({self.base()})")   # load -> store data
             else:
                 self.emit(f"{self.r.choice(R_OPS + M_OPS)} {self.reg()}, {rd}, {self.reg()}")
         else:
@@ -131,6 +142,9 @@ class Gen:
     def program(self, n):
         self.lines += [".section .text.init", ".globl _start", "_start:"]
         self.emit(f"la {BASE}, buf")
+        for reg, off in zip(ALIAS, (2048, 4096, 8192)):
+            self.emit(f"li {reg}, {off}")
+            self.emit(f"add {reg}, {reg}, {BASE}")
         for r in POOL:
             self.li(r, self.value())
         count = 0
@@ -159,6 +173,9 @@ class Gen:
         ]
         for _ in range(72):
             self.lines.append(f"    .word {self.value():#010x}")
+        self.lines.append(f"    .space {REGION}")
+        self.lines.append(".globl buf_end")
+        self.lines.append("buf_end:")
         self.lines += [
             "",
             ".section .tohost, \"aw\", @progbits",

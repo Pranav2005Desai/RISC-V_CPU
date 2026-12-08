@@ -167,6 +167,10 @@ class ISS:
             return -r if sa < 0 else r
         return a if b == 0 else a % b                   # REMU
 
+    def dump(self, begin, end):
+        """Memory words in [begin, end), one hex word per line (as the testbench dumps)."""
+        return [f"{self.rd(a, 4):08x}" for a in range(begin, end, 4)]
+
     def run(self, trace_path, max_steps=2_000_000):
         with open(trace_path, "w") as f:
             for _ in range(max_steps):
