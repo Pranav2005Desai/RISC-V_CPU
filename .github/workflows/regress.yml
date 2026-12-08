@@ -34,3 +34,15 @@ jobs:
 
       - name: Benchmarks
         run: make bench VERILATOR=verilator-cli
+
+      - name: Cached system - build
+        run: make soc VERILATOR=verilator-cli
+
+      - name: Cached system - compliance through the caches
+        run: make soc-compliance VERILATOR=verilator-cli ARCH_TEST=../riscv-arch-test
+
+      - name: Cached system - random programs, random memory timing, memory check
+        run: make soc-random VERILATOR=verilator-cli N=300
+
+      - name: Cached system - benchmarks
+        run: make soc-bench VERILATOR=verilator-cli

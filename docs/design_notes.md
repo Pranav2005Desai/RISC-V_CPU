@@ -57,3 +57,28 @@ See `bug_journal.md` #1. While EX is held, the forwarding sources drain, so an o
   - The small register pool makes dependencies the common case, and trace comparison reports the first wrong instruction.
 - **Assertions** catch control bugs at the cycle they happen, before they become a wrong register value hundreds of cycles later.
 - **Mutation testing** checks the checkers. A survived mutant is a stimulus gap; the x0 case in the bug journal is the example.
+
+## Why freeze the whole pipeline on a data miss, including MEM/WB?
+
+- The instruction in EX may be using a value forwarded from MEM/WB. If MEM/WB drained while EX waited, that value would disappear, and EX would fall back to the stale register value it read in ID.
+- Holding MEM/WB keeps the forwarding source alive. The cost is that the WB stage repeats its register write every frozen cycle. That is harmless, because it writes the same value, but the retire port must report the instruction only once, so a `wb_fresh` flag marks the first cycle.
+
+## Why does a fetch miss insert bubbles instead of freezing?
+
+Instructions already past IF do not depend on the one being fetched, so they keep going and the miss overlaps with useful work. Only a data miss has to stop everything, because the instruction in MEM must finish before the younger ones can.
+
+## Why a write-back, write-allocate D-cache?
+
+- **Write-back:** stores that hit cost no memory traffic. sort makes 35k data accesses but only 66 write-backs.
+- **Write-allocate:** a store miss brings the line in, so the following accesses to that line hit.
+- **The cost is complexity:** dirty bits, write-backs on eviction, and a flush before anything outside the cache can read memory.
+
+## Why true LRU with age counters?
+
+- **Scaling:** for 2 ways it is one bit per set; for 8 ways, 3 bits per way. Hardware usually switches to tree pseudo-LRU above 4 ways.
+- **A surprise:** the cache study shows LRU's weakness. With a strided access pattern slightly larger than a set, LRU evicts exactly the line that will be needed next (matmul32 at 8-way).
+
+## Why verify against final memory contents, not just the instruction trace?
+
+- **What the trace misses:** it checks every value the core reads and writes, but not what ends up in memory. A dirty line that is never written back, or is written to the wrong address, may never be read again inside the program.
+- **The extra check:** after a flush, the testbench dumps the data region and compares it with the ISS. The write-back mutants (wrong address, dropped victim, flush skipping a set) are caught this way.
