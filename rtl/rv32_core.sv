@@ -6,8 +6,10 @@
 //  - 1-cycle load-use stall
 //  - Branches and jumps resolved in EX, predict not-taken, 2-cycle flush
 //  - Single-cycle multiplier, iterative divider that stalls EX
-//  - Harvard memory interface with combinational read (TB / BRAM-with-
-//    output-register would need one more fetch stage)
+//  - Harvard memory interface with combinational read and a READY per port:
+//    READY low on fetch inserts bubbles into ID; READY low on a load/store
+//    in MEM freezes the whole pipeline until the access completes
+//    (ideal memory: tie both READYs high)
 //  - Retire port in WB (PC, instruction, register and memory effects) used by
 //    the testbench to compare every retired instruction against a reference
 //    model, plus performance counters
@@ -23,6 +25,7 @@ module rv32_core
   // instruction memory
   output logic [31:0] imem_addr,
   input  logic [31:0] imem_rdata,
+  input  logic        imem_ready,
 
   // data memory
   output logic        dmem_re,
@@ -31,6 +34,7 @@ module rv32_core
   output logic [3:0]  dmem_be,
   output logic [31:0] dmem_wdata,
   input  logic [31:0] dmem_rdata,
+  input  logic        dmem_ready,
 
   // retire port (one instruction per cycle at most)
   output logic        ret_valid,
@@ -108,6 +112,9 @@ module rv32_core
   logic flush_id, flush_ex, flush_mem;
   logic load_use;
 
+  // memory stall: a load/store in MEM is waiting for the data port
+  logic freeze;
+
   // EX results needed by IF
   logic        ex_redirect;
   logic [31:0] ex_target;
@@ -121,9 +128,10 @@ module rv32_core
   logic [31:0] pc_next;
 
   always_comb begin
-    if (ex_redirect)    pc_next = ex_target;
-    else if (stall_if)  pc_next = pc;
-    else                pc_next = pc + 32'd4;
+    if (freeze)                        pc_next = pc;
+    else if (ex_redirect)              pc_next = ex_target;
+    else if (stall_if || !imem_ready)  pc_next = pc;
+    else                               pc_next = pc + 32'd4;
   end
 
   always_ff @(posedge clk or negedge rst_n) begin
@@ -137,10 +145,19 @@ module rv32_core
     if (!rst_n) begin
       if_id <= '{valid: 1'b0, pc: '0, inst: NOP};
     end
+    else if (freeze) begin
+      // hold
+    end
     else if (flush_id) begin
       if_id <= '{valid: 1'b0, pc: '0, inst: NOP};
     end
-    else if (!stall_id) begin
+    else if (stall_id) begin
+      // hold
+    end
+    else if (!imem_ready) begin
+      if_id <= '{valid: 1'b0, pc: '0, inst: NOP};   // fetch miss: bubble
+    end
+    else begin
       if_id <= '{valid: 1'b1, pc: pc, inst: imem_rdata};
     end
   end
@@ -183,6 +200,9 @@ module rv32_core
     if (!rst_n) begin
       id_ex <= '0;
       id_ex.ctrl <= CTRL_NOP;
+    end
+    else if (freeze) begin
+      // hold
     end
     else if (flush_ex) begin
       id_ex.valid <= 1'b0;
@@ -255,6 +275,7 @@ module rv32_core
     .clk    (clk),
     .rst_n  (rst_n),
     .valid  (id_ex.valid && id_ex.ctrl.is_md),
+    .hold   (freeze),
     .funct3 (id_ex.funct3),
     .a      (ex_a),
     .b      (ex_b),
@@ -280,6 +301,9 @@ module rv32_core
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
       ex_mem <= '0;
+    end
+    else if (freeze) begin
+      // hold
     end
     else if (flush_mem) begin
       ex_mem.valid     <= 1'b0;
@@ -326,11 +350,22 @@ module rv32_core
   assign dmem_we   = ex_mem.valid && ex_mem.mem_write;
   assign dmem_be   = dmem_we ? store_be : 4'b0000;
 
+  assign freeze = (dmem_re || dmem_we) && !dmem_ready;
+
+  // MEM/WB is held during a freeze too, so its value stays available for
+  // forwarding; wb_fresh makes sure each instruction retires only once.
+  logic wb_fresh;
+
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
-      mem_wb <= '0;
+      mem_wb   <= '0;
+      wb_fresh <= 1'b0;
+    end
+    else if (freeze) begin
+      wb_fresh <= 1'b0;
     end
     else begin
+      wb_fresh          <= 1'b1;
       mem_wb.valid      <= ex_mem.valid;
       mem_wb.pc         <= ex_mem.pc;
       mem_wb.inst       <= ex_mem.inst;
@@ -350,7 +385,7 @@ module rv32_core
   // WB / retire
   // =====================================================================
 
-  assign ret_valid      = mem_wb.valid;
+  assign ret_valid      = mem_wb.valid && wb_fresh;
   assign ret_pc         = mem_wb.pc;
   assign ret_inst       = mem_wb.inst;
   assign ret_rd         = mem_wb.reg_write ? mem_wb.rd : 5'd0;
@@ -408,6 +443,8 @@ module rv32_core
   logic [31:0] perf_branches;     // conditional branches executed
   logic [31:0] perf_fwd_mem;      // EX operands taken from EX/MEM
   logic [31:0] perf_fwd_wb;       // EX operands taken from MEM/WB
+  logic [31:0] perf_imem_stall;   // cycles fetch was waiting (bubble into ID)
+  logic [31:0] perf_dmem_stall;   // cycles the pipeline was frozen on a load/store
 
   logic ex_uses_a, ex_uses_b;
   assign ex_uses_a = id_ex.valid && id_ex.ctrl.uses_rs1;
@@ -423,20 +460,30 @@ module rv32_core
       perf_branches  <= '0;
       perf_fwd_mem   <= '0;
       perf_fwd_wb    <= '0;
+      perf_imem_stall <= '0;
+      perf_dmem_stall <= '0;
     end
     else begin
-      perf_cycles  <= perf_cycles + 64'd1;
-      if (ret_valid)                              perf_instret   <= perf_instret + 64'd1;
-      if (load_use && !md_stall && !ex_redirect)  perf_load_use  <= perf_load_use + 32'd1;
-      if (md_stall)                               perf_div_stall <= perf_div_stall + 32'd1;
-      if (ex_redirect && !md_stall)               perf_redirects <= perf_redirects + 32'd1;
-      if (id_ex.valid && id_ex.ctrl.is_branch && !md_stall)
-                                                  perf_branches  <= perf_branches + 32'd1;
-      if (!md_stall) begin
-        perf_fwd_mem <= perf_fwd_mem + 32'(ex_uses_a && fwd_a == FWD_MEM)
-                                     + 32'(ex_uses_b && fwd_b == FWD_MEM);
-        perf_fwd_wb  <= perf_fwd_wb  + 32'(ex_uses_a && fwd_a == FWD_WB)
-                                     + 32'(ex_uses_b && fwd_b == FWD_WB);
+      perf_cycles <= perf_cycles + 64'd1;
+      if (ret_valid) perf_instret <= perf_instret + 64'd1;
+
+      if (freeze) begin
+        perf_dmem_stall <= perf_dmem_stall + 32'd1;
+      end
+      else begin
+        if (!imem_ready && !stall_if && !ex_redirect)
+                                                    perf_imem_stall <= perf_imem_stall + 32'd1;
+        if (load_use && !md_stall && !ex_redirect)  perf_load_use  <= perf_load_use + 32'd1;
+        if (md_stall)                               perf_div_stall <= perf_div_stall + 32'd1;
+        if (ex_redirect && !md_stall)               perf_redirects <= perf_redirects + 32'd1;
+        if (id_ex.valid && id_ex.ctrl.is_branch && !md_stall)
+                                                    perf_branches  <= perf_branches + 32'd1;
+        if (!md_stall) begin
+          perf_fwd_mem <= perf_fwd_mem + 32'(ex_uses_a && fwd_a == FWD_MEM)
+                                       + 32'(ex_uses_b && fwd_b == FWD_MEM);
+          perf_fwd_wb  <= perf_fwd_wb  + 32'(ex_uses_a && fwd_a == FWD_WB)
+                                       + 32'(ex_uses_b && fwd_b == FWD_WB);
+        end
       end
     end
   end

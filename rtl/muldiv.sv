@@ -17,6 +17,7 @@ module muldiv (
   input  logic        rst_n,
 
   input  logic        valid,     // EX holds an RV32M instruction
+  input  logic        hold,      // pipeline frozen (memory stall): keep state
   input  logic [2:0]  funct3,
   input  logic [31:0] a,         // rs1 (after forwarding)
   input  logic [31:0] b,         // rs2 (after forwarding)
@@ -82,6 +83,10 @@ module muldiv (
       neg_q    <= 1'b0;
       neg_r    <= 1'b0;
       want_rem <= 1'b0;
+    end
+    else if (hold) begin
+      // frozen by a memory stall: the instruction stays in EX, so keep
+      // the divider exactly where it is (DONE must not fall back to IDLE)
     end
     else if (!valid) begin
       state <= IDLE;

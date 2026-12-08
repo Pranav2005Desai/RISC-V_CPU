@@ -28,6 +28,7 @@ module rv32_core_sva
   input logic        load_use,
   input logic        md_stall,
   input logic        ex_redirect,
+  input logic        freeze,
 
   input logic        dmem_re,
   input logic        dmem_we,
@@ -53,22 +54,22 @@ module rv32_core_sva
 
   // A redirect squashes both younger instructions.
   a_redirect_flush: assert property (
-    ex_redirect && !md_stall |=> !if_id_valid && !id_ex_valid)
+    ex_redirect && !md_stall && !freeze |=> !if_id_valid && !id_ex_valid)
     else $error("SVA: wrong-path instruction survived a redirect");
 
   // A load-use stall leaves a bubble in EX.
   a_load_use_bubble: assert property (
-    load_use && !md_stall && !ex_redirect |=> !id_ex_valid)
+    load_use && !md_stall && !ex_redirect && !freeze |=> !id_ex_valid)
     else $error("SVA: no bubble after load-use stall");
 
   // A stalled PC stays put unless it is being redirected.
   a_pc_hold: assert property (
-    stall_if && !ex_redirect |=> pc == $past(pc))
+    (stall_if && !ex_redirect) || freeze |=> pc == $past(pc))
     else $error("SVA: PC moved during a stall");
 
   // The divider always finishes: at most 33 consecutive stall cycles.
   a_div_bounded: assert property (
-    md_stall |-> ##[1:34] !md_stall)
+    md_stall && !freeze |-> ##[1:34] (!md_stall || freeze))
     else $error("SVA: divider stall did not end");
 
   // Never hold and flush the same pipeline register.
@@ -96,6 +97,7 @@ module rv32_core_sva
   c_redirect:  cover property (ex_redirect);
   c_div_stall: cover property (md_stall ##1 !md_stall);
   c_stall_if:  cover property (stall_if);
+  c_freeze:    cover property (freeze ##1 !freeze);
 
 endmodule
 
@@ -119,6 +121,7 @@ bind rv32_core rv32_core_sva u_sva (
   .load_use        (load_use),
   .md_stall        (md_stall),
   .ex_redirect     (ex_redirect),
+  .freeze          (freeze),
   .dmem_re         (dmem_re),
   .dmem_we         (dmem_we),
   .ret_valid       (ret_valid),

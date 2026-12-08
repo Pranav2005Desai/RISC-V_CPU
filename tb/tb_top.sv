@@ -29,6 +29,8 @@ module tb_top;
   // DUT
 
   logic [31:0] imem_addr, imem_rdata;
+  logic        imem_ready = 1'b1;     // ideal memory: never stalls
+  logic        dmem_ready = 1'b1;
   logic        dmem_re, dmem_we;
   logic [31:0] dmem_addr, dmem_wdata, dmem_rdata;
   logic [3:0]  dmem_be;
