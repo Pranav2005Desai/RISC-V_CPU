@@ -1,5 +1,5 @@
-// 32x32 integer matrix multiply: 12 KiB working set, larger than the
-// default data cache, with a column walk through b (stride 128 bytes).
+// 32x32 integer matrix multiply: 12 KiB working set, with a column walk
+// through b (stride 128 bytes).
 #define N 32
 static int a[N][N], b[N][N], c[N][N];
 

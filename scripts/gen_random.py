@@ -17,11 +17,7 @@ import sys
 
 POOL = [f"x{i}" for i in range(1, 9)]     # x1..x8: random data registers
 BASE = "x30"                               # data buffer pointer
-ALIAS = ["x26", "x27", "x28"]              # buf + 2, 4 and 8 KiB: the 4 and 8 KiB bases
-                                           # alias buf's cache sets (conflict misses,
-                                           # evictions); with offsets up to 2 KiB the
-                                           # bases together touch every set of a cache
-                                           # with up to 4 KiB per way
+ALIAS = ["x26", "x27", "x28"]              # buf + 2, 4 and 8 KiB: extra base registers
 REGION = 12288                             # bytes reserved after buf
 TMP = "x31"                                # used for JALR address
 LOOP = "x29"                               # loop counter

@@ -36,56 +36,12 @@ MUTATIONS = [
 ]
 
 
-# Bugs in the cache / memory-stall logic, checked on the cached system with
-# random memory timing (trace vs. ISS and memory contents after flush).
-SOC_MUTATIONS = [
-    ("store hit does not set the dirty bit", "rtl/cache.sv",
-     "              dirty[idx][hit_way] <= 1'b1;", ""),
-    ("write-back goes to the new line's address", "rtl/cache.sv",
-     "assign m_awaddr  = {tags[wb_idx][wb_way], wb_idx, {OFF_W{1'b0}}};",
-     "assign m_awaddr  = {m_tag, wb_idx, {OFF_W{1'b0}}};"),
-    ("dirty victim dropped without write-back", "rtl/cache.sv",
-     "state  <= (WRITABLE && valid[idx][victim] && dirty[idx][victim]) ? WB_AW : RF_AR;",
-     "state  <= RF_AR;"),
-    ("refill writes each beat one word late", "rtl/cache.sv",
-     "data[m_idx][m_way][beat] <= m_rdata;", "data[m_idx][m_way][beat + 1'b1] <= m_rdata;"),
-    ("flush skips the last set", "rtl/cache.sv",
-     "if (f_set == IDX_W'(SETS - 1)) begin", "if (f_set == IDX_W'(SETS - 2)) begin"),
-    # Equivalent: the data cache only accepts R beats in RF_R, which it can
-    # only reach once its own AR has been granted, so stray RVALIDs during an
-    # instruction refill are never consumed.
-    ("arbiter shows I-cache read data to the D-cache too (equivalent)", "rtl/axi_rd_arbiter.sv",
-     "assign m1_rvalid = (state == DATA) &&  grant && s_rvalid;",
-     "assign m1_rvalid = (state == DATA) && s_rvalid;"),
-    ("arbiter takes RREADY from the D-cache only", "rtl/axi_rd_arbiter.sv",
-     "assign s_rready  = (state == DATA) && (grant ? m1_rready : m0_rready);",
-     "assign s_rready  = (state == DATA) && m1_rready;"),
-    ("instruction retired twice during a memory stall", "rtl/rv32_core.sv",
-     "assign ret_valid      = mem_wb.valid && wb_fresh;", "assign ret_valid      = mem_wb.valid;"),
-    ("fetch uses the instruction before the I-cache is ready", "rtl/rv32_core.sv",
-     "    else if (!imem_ready) begin\n      if_id <= '{valid: 1'b0, pc: '0, inst: NOP};   // fetch miss: bubble\n    end\n",
-     ""),
-    # Equivalent: a freeze can only begin in the divide's first EX cycle (MEM
-    # holds bubbles afterwards), and everything it reads is frozen with it, so
-    # a divide that runs on and restarts produces the same result, later.
-    ("divider keeps running while the pipeline is frozen (equivalent)", "rtl/muldiv.sv",
-     "    else if (hold) begin\n", "    else if (1'b0) begin\n"),
-    ("ID/EX not held during a memory stall", "rtl/rv32_core.sv",
-     "      id_ex.ctrl <= CTRL_NOP;\n    end\n    else if (freeze) begin\n      // hold\n    end\n",
-     "      id_ex.ctrl <= CTRL_NOP;\n    end\n"),
-    ("EX/MEM not held during a memory stall", "rtl/rv32_core.sv",
-     "      ex_mem <= '0;\n    end\n    else if (freeze) begin\n      // hold\n    end\n",
-     "      ex_mem <= '0;\n    end\n"),
-]
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("-n", type=int, default=30)
-    ap.add_argument("--soc", action="store_true", help="cache / memory-stall mutations")
     args = ap.parse_args()
 
-    muts = SOC_MUTATIONS if args.soc else MUTATIONS
+    muts = MUTATIONS
     killed = 0
     for name, path, old, new in muts:
         work = os.path.join(ROOT, "build", "mutant")
@@ -97,18 +53,13 @@ def main():
             sys.exit(f"mutation '{name}': pattern not found in {path}")
         open(f, "w").write(src.replace(old, new, 1))
 
-        b = subprocess.run(["make", "-C", work, "soc" if args.soc else "sim"],
-                           capture_output=True, text=True)
+        b = subprocess.run(["make", "-C", work, "sim"], capture_output=True, text=True)
         if b.returncode:
             print(f"  ?     {name}: mutant does not build")
             continue
         env = dict(os.environ)
+        env.pop("SIM", None)
         cmd = [sys.executable, os.path.join(work, "scripts", "run_random.py"), "-n", str(args.n)]
-        if args.soc:
-            env["SIM"] = os.path.join(work, "build", "Vtb_soc")
-            cmd.append("--soc")
-        else:
-            env.pop("SIM", None)
         r = subprocess.run(cmd, capture_output=True, text=True, env=env)
         dead = r.returncode != 0
         equivalent = "(equivalent)" in name

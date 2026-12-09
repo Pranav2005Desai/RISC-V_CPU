@@ -1,5 +1,4 @@
-// Sequential read-modify-write over a 16 KiB array, 4 passes: capacity misses
-// whenever the data cache is smaller than the array; long lines help.
+// Sequential read-modify-write over a 16 KiB array, 4 passes.
 #define N 4096
 static int v[N];
 

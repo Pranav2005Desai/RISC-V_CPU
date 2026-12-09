@@ -1,10 +1,9 @@
-# RV32IM 5-Stage Pipelined RISC-V Core with L1 Caches
+# RV32IM 5-Stage Pipelined RISC-V Core
 
 A classic in-order 5-stage RISC-V pipeline (IF, ID, EX, MEM, WB) implementing
-RV32IM, written in SystemVerilog and verified with Verilator. The repository has two layers:
+RV32IM, written in SystemVerilog and verified with Verilator.
 
-1. **The core** (`rv32_core`), run against ideal memory. This is described first.
-2. **The cached system** (`rv32_soc`): the core with set-associative L1 instruction and data caches, write-back data cache, and an AXI4 memory interface. See [Cached system](#cached-system-l1-caches--axi4) below.
+L1 instruction and data caches with an AXI4 memory interface are in development on the [`l1-caches`](https://github.com/Pranav2005Desai/RISC-V_CPU/tree/l1-caches) branch.
 
 - Full forwarding (EX/MEM and MEM/WB into EX) plus register-file write-through
 - Hazard unit: 1-cycle load-use stall, 2-cycle flush on taken branches and jumps
@@ -74,7 +73,7 @@ Details that matter:
 
 **Reference model.** `scripts/iss.py` is an RV32IM instruction-set simulator written from the ISA spec, independent of the RTL. The testbench writes a retire trace from the core's WB-stage retire port in the same format, and the two traces are compared line by line. A bug is reported at the first instruction that differs.
 
-**Random program generator.** `scripts/gen_random.py` builds programs from a small register pool (x0 to x8), so most instructions depend on one of the previous few. Memory accesses use four base registers 2, 4 and 8 KiB apart, which makes them alias in the caches. Operands are seeded with corner values (0, -1, INT_MIN, INT_MAX). The mix includes back-to-back load-use pairs, load-to-store-data, forward branches, JAL, AUIPC+JALR, short counted loops and every M instruction. Across 1000 programs it exercised:
+**Random program generator.** `scripts/gen_random.py` builds programs from a small register pool (x0 to x8), so most instructions depend on one of the previous few. Memory accesses use four base registers spread over 12 KiB. Operands are seeded with corner values (0, -1, INT_MIN, INT_MAX). The mix includes back-to-back load-use pairs, load-to-store-data, forward branches, JAL, AUIPC+JALR, short counted loops and every M instruction. Across 1000 programs it exercised:
 
 | Event | Count |
 |---|---:|
@@ -134,10 +133,7 @@ Stall columns are cycles lost.
 ```
 rtl/          rv32_pkg, decoder, regfile, alu, branch_unit, muldiv, lsu,
               hazard_unit, rv32_core (top), rv32_core_sva (bound assertions)
-              cache, axi_rd_arbiter, rv32_soc (cached system)
-tb/           tb_top: ideal memory, tohost halt, signature / trace / perf output
-              tb_soc: AXI4 memory model with latency/random stalls, cache flush
-              axi_protocol_checker: AXI4 SVA (shared with the AXI4 UVM project)
+tb/           tb_top: memory model, tohost halt, signature / trace / perf output
 compliance/   riscv-arch-test target header and linker script
 sw/           crt0, linker script, C benchmarks
 scripts/      iss.py (reference model), gen_random.py, run_random.py,
@@ -161,95 +157,10 @@ python3 scripts/run_mutations.py          # mutation check
 ## Limitations and next steps
 
 - **No Zicsr / traps.** FENCE, ECALL and EBREAK retire as no-ops, and misaligned or illegal instructions are caught by assertions rather than trapping.
-- **Combinational cache lookup.** The cache arrays are read combinationally (flip-flop or LUT-RAM storage). Mapping them to synchronous block RAM needs a registered lookup, which adds a pipeline stage or a cycle on every hit.
+- **Combinational-read memories.** The core expects a memory port that answers in the same cycle, with a READY signal per port for stalls. Synchronous block RAM needs one extra fetch stage, or reading on the falling edge.
 - **Next steps:**
   - Zicsr with M-mode traps and precise exceptions
   - Branch prediction (BTB + 2-bit BHT)
-  - Write buffer and critical-word-first refill
+  - L1 instruction and data caches with AXI4 (in progress, `l1-caches` branch)
   - FPGA implementation with Fmax and utilisation numbers
 
-## Cached system: L1 caches + AXI4
-
-```
-  rv32_core --fetch--> I-cache (2 KiB, 2-way) --AR/R--+
-            --ld/st--> D-cache (4 KiB, 2-way) --AR/R--+--> axi_rd_arbiter --> AXI4 read
-                         write-back           --AW/W/B---------------------> AXI4 write
-```
-
-### Caches (`rtl/cache.sv`)
-
-One parameterized module (sets, ways, line size) serves as both the I-cache and the D-cache.
-
-- **Organization:** set-associative with true LRU (per-set age counters). The victim is an invalid way if there is one, otherwise the oldest.
-- **Hits:** combinational lookup, so a hit completes in the same cycle with no stall.
-- **D-cache write policy:** write-back, write-allocate. A store hit only sets the dirty bit. A miss on a dirty victim writes the whole line back (AW, W ×N, B), then refills (AR, R ×N), both as single INCR bursts.
-- **Flush:** a flush port walks every line and writes back the dirty ones. The testbench uses it before reading memory.
-- **Read arbiter** (`rtl/axi_rd_arbiter.sv`): shares one AXI read port between the two caches, one burst at a time. The D-cache wins a tie, because a data miss stops the whole pipeline.
-
-### How the pipeline waits for memory
-
-| Event | Effect | Why |
-|---|---|---|
-| I-cache miss | PC held, bubbles into ID | Older instructions keep flowing and finish |
-| D-cache miss on a load or store in MEM | Whole pipeline frozen, **including MEM/WB** | Keeps the MEM/WB forwarding value alive for the instruction waiting in EX |
-| Retire during a freeze | `wb_fresh` flag, retire once | MEM/WB is held, so it would otherwise retire again every cycle |
-| Divide in EX during a freeze | Divider holds its state | Clean restart-free behavior (see the equivalent mutant below) |
-| Redirect during an I-miss | PC takes the target; the cache finishes the old refill first | Refill addresses are latched at the miss |
-
-### Verification
-
-| Method | Result |
-|---|---|
-| `riscv-arch-test` through the caches (signature read after a flush) | 46/46, with fixed latency and with random AXI stalls |
-| Random programs vs. ISS: random memory latency (1–30 cycles), random stalls on all 5 AXI channels, accesses that alias cache sets, then **memory compared with the ISS after a flush** | 1000/1000 programs, 815,674 instructions, 102,138 D-misses, 50,666 dirty write-backs |
-| Other cache shapes (direct-mapped, 8-way, 64 B lines, 16 KiB 4-way) | 150/150 random programs each |
-| AXI4 protocol checker (SVA, reused from the AXI4 UVM project) on the memory port | No violations |
-| Cache self-checks | At most one hit way; refill beat count; no error responses |
-| Mutation check (`run_mutations.py --soc`) | **10/10** non-equivalent bugs caught, 2 equivalent |
-
-| Injected bug | Caught by |
-|---|---|
-| Store hit does not set the dirty bit | Memory compare / trace |
-| Write-back to the new line's address | Memory compare / trace |
-| Dirty victim dropped without write-back | Memory compare / trace |
-| Refill writes each beat one word late | Trace |
-| Flush skips the last set | Memory compare (4/20 programs) |
-| Arbiter takes RREADY from the D-cache only | Timeout (I-refill hangs) |
-| Instruction retired twice during a memory stall | Trace |
-| Fetch uses the instruction before the I-cache is ready | Trace |
-| ID/EX or EX/MEM not held during a memory stall | Trace |
-| I-cache read data also shown to the D-cache | Equivalent: the D-cache only accepts R beats after its own AR is granted |
-| Divider keeps running during a freeze | Equivalent: everything it reads is frozen with it, so it restarts with the same operands |
-
-### Performance (4 KiB 2-way D-cache, memory latency 20 cycles)
-
-| Benchmark | CPI, ideal memory | CPI, cached | D-miss rate |
-|---|---:|---:|---:|
-| crc32 | 1.28 | 1.33 | 2.9% |
-| sort | 1.49 | 1.53 | 0.2% |
-| matmul (16×16) | 1.28 | 1.52 | 1.9% |
-| matmul32 (32×32, 12 KiB) | 1.28 | 2.08 | 9.1% |
-| stream (16 KiB, 4 passes) | 1.30 | 2.92 | 15.0% |
-
-The full capacity, associativity and line-size sweep is in [`docs/cache_study.md`](docs/cache_study.md). Highlights:
-
-- **Capacity has a cliff, not a slope.** matmul32's miss rate goes from 51% at 2 KiB to 9% at 4 KiB.
-- **More ways made matmul32 worse** (9% at 2-way, 20% at 8-way, same capacity). A 128 B-stride column walk lands on fewer sets when there are fewer of them.
-- **64 B lines quarter stream's miss rate but double memory traffic.**
-
-### Running
-
-```bash
-make soc                                    # D_SETS=128 D_WAYS=2 D_LINE=4 by default
-make soc-compliance ARCH_TEST=path/to/riscv-arch-test
-make soc-random N=1000                      # random memory timing + memory check
-make soc-bench                              # CPI with caches
-make cache-study                            # design-space sweep
-python3 scripts/run_mutations.py --soc      # cache / stall mutations
-```
-
-## References
-
-- *The RISC-V Instruction Set Manual, Volume I: Unprivileged ISA*
-- Patterson & Hennessy, *Computer Organization and Design: RISC-V Edition*, ch. 4
-- [riscv-arch-test](https://github.com/riscv-non-isa/riscv-arch-test)
